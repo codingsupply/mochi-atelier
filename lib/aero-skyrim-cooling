@@ -1,0 +1,234 @@
+#!/usr/bin/python3
+import os
+import socket
+import struct
+import subprocess
+import time
+
+import aero_curve as curve
+import device
+
+if not device.KNOWN:
+    raise SystemExit(2)
+
+
+def get_energy():
+    return subprocess.check_output(
+        ["/usr/bin/powerprofilesctl", "get"], text=True, timeout=2
+    ).strip()
+
+
+def set_energy(value):
+    if value not in curve.ENERGY.values():
+        raise ValueError("Power profile")
+    subprocess.run(["/usr/bin/powerprofilesctl", "set", value], check=True, timeout=3)
+    if get_energy() != value:
+        raise RuntimeError("Power profile not confirmed")
+
+
+class Connection:
+    def __init__(self):
+        self.peer = None
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.listener.bind(f"\0aero.profiles.{os.getuid()}.{os.getpid()}")
+        self.listener.listen(2)
+        self.listener.setblocking(False)
+
+    def close(self):
+        if self.peer:
+            self.peer.close()
+        self.listener.close()
+
+    def update(self, name):
+        try:
+            client, _ = self.listener.accept()
+        except BlockingIOError:
+            pass
+        else:
+            _, uid, _ = struct.unpack(
+                "3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            )
+            if uid != 0 or self.peer:
+                client.close()
+            else:
+                client.settimeout(0.75)
+                self.peer = client
+        if not self.peer:
+            return None
+        try:
+            self.peer.sendall(name.encode("ascii"))
+            return int(self.peer.recv(8))
+        except (OSError, ValueError):
+            self.peer.close()
+            self.peer = None
+            return None
+
+
+import signal
+import sys
+from pathlib import Path
+
+base = Path("/sys/devices/platform/aorus_laptop")
+speed = base / "fan_custom_speed"
+mode = base / "fan_mode"
+ac = Path("/sys/class/power_supply/ADP1/online")
+
+
+def read(p):
+    return p.read_text().strip()
+
+
+def setval(p, n):
+    p.write_text(str(n) + "\n")
+    if read(p) != str(n):
+        raise RuntimeError("No confirmation from " + p.name)
+
+
+def skyrim():
+    return (
+        read(ac) == "1"
+        and subprocess.run(
+            ["/usr/bin/pgrep", "-ix", "SkyrimSE.exe"],
+            timeout=2,
+            check=False,
+            stdout=subprocess.DEVNULL,
+        ).returncode
+        == 0
+    )
+
+
+def stop(*args):
+    raise SystemExit(0)
+
+
+def restore():
+    info = curve.runtime()
+    original = info.get("original_mode", 2)
+    if original not in (0, 1, 2):
+        original = 2
+    try:
+        if info and type(info.get("old")) is int and 0 <= info["old"] <= 255:
+            if read(mode) == "5" and int(read(speed)) in [
+                info.get("last"),
+                info.get("target"),
+            ]:
+                setval(mode, original)
+            if read(mode) in ("0", "1", "2") and int(read(speed)) in [
+                info.get("last"),
+                info.get("target"),
+            ]:
+                setval(speed, info["old"])
+    except (OSError, ValueError, RuntimeError):
+        if read(mode) == "5":
+            setval(mode, original)
+        raise
+    try:
+        if (
+            info
+            and info.get("energy") != info.get("prior")
+            and info.get("prior") in curve.ENERGY.values()
+            and get_energy() == info.get("energy")
+        ):
+            set_energy(info["prior"])
+    finally:
+        curve.RUN.unlink(missing_ok=True)
+
+
+def main():
+    original = int(read(mode))
+    if read(ac) != "1" or original not in (0, 1, 2):
+        return
+    old = int(read(speed))
+    devices = {
+        read(p / "name"): p
+        for p in Path("/sys/class/hwmon").glob("hwmon*")
+        if (p / "name").exists()
+    }
+    hw = devices["aorus_laptop"]
+    cpu = next(
+        p.with_name(p.name.replace("label", "input"))
+        for p in devices["coretemp"].glob("temp*_label")
+        if read(p).startswith("Package id")
+    )
+    regulator = curve.Regulator()
+    last = None
+    state = {}
+    prior = get_energy()
+    session = Connection()
+    gaming = False
+    last_name = None
+    bad = 0
+    try:
+        while read(ac) == "1":
+            if read(mode) != (str(original) if last is None else "5") or (
+                last is not None and int(read(speed)) != last
+            ):
+                break
+            gpu = int(
+                subprocess.check_output(
+                    [
+                        "/usr/bin/nvidia-smi",
+                        "--query-gpu=temperature.gpu",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    text=True,
+                    timeout=3,
+                ).splitlines()[0]
+            )
+            d = curve.load()
+            name = d["name"]
+            if name != last_name:
+                gaming = name == "Gaming" and skyrim()
+            if gaming and not skyrim():
+                break
+            target = regulator.step(d["profiles"][name], gpu, int(read(cpu)) / 1000)
+            if last is not None:
+                low = min(int(read(hw / s)) for s in ("fan1_input", "fan2_input")) < (
+                    4000 if last >= 220 else 1200
+                )
+                bad = bad + 1 if low else 0
+                if bad >= 3:
+                    raise RuntimeError("Fan speed too low")
+            else:
+                bad = 0
+            new = {
+                "name": name,
+                "energy": curve.ENERGY[name],
+                "prior": prior,
+                "original_mode": original,
+                "game_bound": gaming,
+                "confirmed": session.update(name),
+                "pid": os.getpid(),
+                "old": old,
+                "last": last,
+                "target": target,
+            }
+            if new != state:
+                curve.save(curve.RUN, new)
+                state = new
+            if name != last_name:
+                if get_energy() != new["energy"]:
+                    set_energy(new["energy"])
+                last_name = name
+            if target != last:
+                if target is None:
+                    setval(mode, original)
+                    setval(speed, old)
+                else:
+                    setval(speed, target)
+                    if last is None:
+                        setval(mode, 5)
+                last = target
+            time.sleep(2)
+    finally:
+        session.close()
+        restore()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--restore"]:
+        restore()
+    else:
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, stop)
+        main()

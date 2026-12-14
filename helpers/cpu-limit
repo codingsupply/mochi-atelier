@@ -1,0 +1,74 @@
+#!/usr/bin/python3 -I
+"""Bounded profile control. No file names or numeric settings supplied by clients."""
+
+import os
+import signal
+import socket
+import struct
+import sys
+import time
+from pathlib import Path
+
+CAP = Path("/sys/devices/system/cpu/intel_pstate/max_perf_pct")
+AC = Path("/sys/class/power_supply/ADP1/online")
+LIMITS = {b"Silent": 55, b"Balanced": 70, b"Gaming": 76, b"Extreme": 100}
+
+
+def stop(*args):
+    raise SystemExit(1)
+
+
+def follow(sock, duration=6 * 3600):
+    original = int(CAP.read_text())
+    if not 1 <= original <= 100:
+        raise ValueError("Intel limit")
+    last = original
+    end = time.monotonic() + duration
+    try:
+        while time.monotonic() < end and AC.read_text().strip() == "1":
+            name = sock.recv(32)
+            if not name:
+                break
+            if name not in LIMITS:
+                raise ValueError("Profile")
+            if int(CAP.read_text()) != last:
+                break
+            goal = min(original, LIMITS[name])
+            if goal != last:
+                last = goal
+                CAP.write_text(str(goal) + "\n")
+                if int(CAP.read_text()) != goal:
+                    raise ValueError("Intel limit not confirmed")
+            sock.sendall(str(last).encode("ascii"))
+    finally:
+        if original != last and int(CAP.read_text()) == last:
+            CAP.write_text(str(original) + "\n")
+            if int(CAP.read_text()) != original:
+                raise ValueError("Restore failed")
+
+
+def main():
+    dmi = Path("/sys/class/dmi/id")
+    if [
+        (dmi / k).read_text().strip().upper() for k in ("sys_vendor", "product_name")
+    ] != ["GIGABYTE", "AERO 15 XD"]:
+        raise SystemExit(2)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, stop)
+    uid = int(os.environ["PKEXEC_UID"])
+    pid = int(sys.argv[1])
+    if uid <= 0 or pid <= 1:
+        raise SystemExit(2)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+        peer.settimeout(12)
+        peer.connect(f"\0aero.profiles.{uid}.{pid}")
+        actual, owner, _ = struct.unpack(
+            "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        )
+        if (actual, owner) != (pid, uid):
+            raise SystemExit(2)
+        follow(peer)
+
+
+if __name__ == "__main__":
+    main()

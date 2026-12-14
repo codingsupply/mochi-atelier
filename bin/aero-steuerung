@@ -1,0 +1,1653 @@
+#!/usr/bin/python3
+"""Aero Control · Mochi Atelier · Gigabyte Aero 15 XD"""
+
+import csv
+import math
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import cairo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import gi
+
+import aero_curve as curve
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+B = Path("/sys/devices/platform/aorus_laptop")
+BAT = Path("/sys/class/power_supply/BAT1")
+HISTORY = Path.home() / ".local/share/aero-steuerung/skyrim.csv"
+FIELDS = [
+    "time",
+    "boost",
+    "mode",
+    "gpu",
+    "watts",
+    "limit",
+    "mhz",
+    "load",
+    "vram",
+    "cap",
+    "thermal",
+    "swthermal",
+    "cpu",
+    "fan1",
+    "fan2",
+    "game",
+]
+QUERY = "temperature.gpu,power.draw,enforced.power.limit,clocks.sm,utilization.gpu,memory.used,clocks_event_reasons.sw_power_cap,clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.sw_thermal_slowdown"
+MODES = ["Normal", "Quiet", "Gaming", "Custom", "Automatic", "Fixed"]
+PROFILES = {0: "balanced", 1: "power-saver", 2: "performance"}
+import art, device
+
+ICE, FIRE, BLUE, WHITE, MUTED = "#187455", "#ac442d", "#7249ae", "#45233d", "#775f73"
+CSS = (Path(__file__).resolve().parent.parent / "lib/atelier.css").read_text()
+
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def number(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def fmt(v, unit="", digits=0):
+    return "–" if number(v) is None else f"{float(v):.{digits}f}" + unit
+
+
+def run(*args):
+    return subprocess.check_output(
+        args, timeout=3, text=True, stderr=subprocess.DEVNULL
+    ).strip()
+
+
+def sample():
+    d = {k: "" for k in FIELDS}
+    for k, node in [
+        ("boost", "gpu_boost"),
+        ("mode", "fan_mode"),
+        ("speed", "fan_custom_speed"),
+        ("charge", "charge_mode"),
+        ("target", "charge_limit"),
+        ("cycles", "battery_cycle"),
+    ]:
+        d[k] = read(B / node)
+    d["time"] = int(time.time())
+    for h in Path("/sys/class/hwmon").glob("hwmon*"):
+        name = read(h / "name")
+        if name == "aorus_laptop":
+            for k in ("fan1", "fan2"):
+                d[k] = read(h / (k + "_input"))
+        if name == "coretemp":
+            for label in h.glob("temp*_label"):
+                if read(label).startswith("Package id"):
+                    d["cpu"] = read(h / label.name.replace("label", "input"))
+                    break
+    d["battery"] = read(BAT / "capacity")
+    d["ac"] = read(Path("/sys/class/power_supply/ADP1/online"))
+    d["profile"] = "–"
+    try:
+        d["profile"] = run("powerprofilesctl", "get")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        d["game"] = int(bool(run("pgrep", "-ix", "SkyrimSE.exe")))
+    except (OSError, subprocess.SubprocessError):
+        d["game"] = 0
+    try:
+        values = (
+            run("nvidia-smi", "--query-gpu=" + QUERY, "--format=csv,noheader,nounits")
+            .splitlines()[0]
+            .split(",")
+        )
+        d.update(zip(FIELDS[3:12], map(str.strip, values)))
+    except (IndexError, OSError, subprocess.SubprocessError):
+        pass
+    d["skyrim_cooling"] = False
+    try:
+        d["skyrim_cooling"] = (
+            run("systemctl", "--user", "is-active", "aero-skyrim-cooling.service")
+            == "active"
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    d["cpu_limit"] = read(Path("/sys/devices/system/cpu/intel_pstate/max_perf_pct"))
+    d["curve_name"] = curve.runtime().get("name", "") if d["skyrim_cooling"] else ""
+    d["session"] = curve.runtime() if d["skyrim_cooling"] else {}
+    return d
+
+
+def apply(changes, profile=None):
+    if not device.nodes(*(node for node, _ in changes)):
+        raise PermissionError("Read only")
+    for node, value in changes:
+        with (B / node).open("w") as stream:
+            stream.write(str(value) + "\n")
+        if read(B / node) != str(value):
+            raise ValueError(node)
+    if profile:
+        run("powerprofilesctl", "set", profile)
+        if run("powerprofilesctl", "get") != profile:
+            raise ValueError("Power profile")
+
+
+def summarize(rows, minimum=90):
+    groups = [[] for _ in range(4)]
+    for row in rows:
+        if (
+            row["boost"] in ("0", "1", "2", "3")
+            and (number(row["load"]) or 0) >= minimum
+            and number(row["load"]) is not None
+        ):
+            groups[int(row["boost"])].append(row)
+
+    def values(group, k):
+        return [float(r[k]) for r in group if number(r[k]) is not None]
+
+    def mean(g, k):
+        a = values(g, k)
+        return sum(a) / len(a) if a else None
+
+    def thermal_share(group):
+        valid = [
+            r
+            for r in group
+            if r["thermal"] in ("Active", "Not Active")
+            and r["swthermal"] in ("Active", "Not Active")
+        ]
+        if not valid:
+            return "–"
+        count = sum("Active" in (r["thermal"], r["swthermal"]) for r in valid)
+        return fmt(100 * count / len(valid), " %")
+
+    return [
+        [
+            str(len(g)),
+            fmt(mean(g, "load"), " %"),
+            fmt(mean(g, "watts"), " W", 1),
+            fmt(max(values(g, "limit"), default=None), " W"),
+            fmt(mean(g, "mhz"), " MHz"),
+            fmt(mean(g, "gpu"), " °C"),
+            thermal_share(g),
+        ]
+        for g in groups
+    ]
+
+
+def ink(c, color, a=1):
+    c.set_source_rgba(*rgb(color), a)
+
+
+def rgb(color):
+    return tuple(int(color[i : i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def text(c, x, y, s, size, col=WHITE, align=0.5):
+    c.select_font_face("Adwaita Sans", 0, 1)
+    c.set_font_size(size)
+    ink(c, col)
+    c.move_to(x - c.text_extents(s).x_advance * align, y)
+    c.show_text(s)
+
+
+def disc(c, r, col, alpha=1, width=0):
+    c.arc(0, 0, r, 0, math.tau)
+    ink(c, col, alpha)
+    if width:
+        c.set_line_width(width)
+        c.stroke()
+    else:
+        c.fill()
+
+
+def box(vertical=False, gap=10, equal=False):
+    return Gtk.Box(
+        orientation=Gtk.Orientation.VERTICAL
+        if vertical
+        else Gtk.Orientation.HORIZONTAL,
+        spacing=gap,
+        homogeneous=equal,
+    )
+
+
+def add(parent, child, expand=False):
+    parent.pack_start(child, expand, True, 0)
+    return child
+
+
+def style(w, *names):
+    for n in names:
+        w.get_style_context().add_class(n)
+    return w
+
+
+def label(p, s="", kind="", grow=False, align=0):
+    l = Gtk.Label(label=s, xalign=align)
+    return add(p, style(l, *kind.split()), grow)
+
+
+def btn(p, s, action, kind="", grow=False):
+    b = Gtk.Button(label=s)
+    b.connect("clicked", lambda *_: action())
+    return add(p, style(b, *kind.split()), grow)
+
+
+def selected(b, on, flat=False):
+    ctx = b.get_style_context()
+    for name, state in [("on", on), ("flat", flat and not on)]:
+        if ctx.has_class(name) != state:
+            (ctx.add_class if state else ctx.remove_class)(name)
+
+
+def panel(p, grow=False, gap=10):
+    return add(p, style(box(True, gap), "panel"), grow)
+
+
+def area(p, height, func):
+    a = Gtk.DrawingArea()
+    a.set_size_request(-1, height)
+    a.connect("draw", func)
+    return add(p, a, True)
+
+
+def scale(p, lo, hi, step, value):
+    w = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, lo, hi, step)
+    w.set_value(value)
+    w.set_digits(0)
+    return add(p, w)
+
+
+class Control:
+    def __init__(self):
+        self.data = {}
+        self.rows = deque(maxlen=3600)
+        self.angle = [0.0, 0.0]
+        self.last = time.monotonic()
+        self.busy = False
+        self.dead = False
+        self.paused = False
+        self.mini = None
+        self.metric = 0
+        self.tab = 0
+        self.root = style(box(True, 14), "root")
+        self.root.set_border_width(16)
+        self.caps = device.capabilities()
+        self.phase = 0
+        self.point_index = 0
+        top = add(self.root, box(False, 8, True))
+        self.studio = None
+        self.nav = [None] * 6
+        for i, title, icon in [
+            (0, "Cockpit", "go-home"),
+            (3, "Profiles", "view-list"),
+            (1, "Boost Lab", "utilities-system-monitor"),
+            (2, "Controls", "preferences-system"),
+            (4, "Mochi Lights", "input-keyboard"),
+            (5, "Device Check", "computer"),
+        ]:
+            b = btn(top, title, lambda i=i: self.page(i), "nav", True)
+            b.set_image(
+                Gtk.Image.new_from_icon_name(icon + "-symbolic", Gtk.IconSize.BUTTON)
+            )
+            b.set_always_show_image(True)
+            self.nav[i] = b
+        self.stack = add(self.root, Gtk.Stack(), True)
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(180)
+        self.pages = [box(True, 12) for _ in self.nav]
+        for i, p in enumerate(self.pages):
+            self.stack.add_named(p, str(i))
+        self.dashboard()
+        self.lab()
+        self.controls()
+        self.curve_editor()
+        self.device_page()
+        for b in self.boosts:
+            b.set_sensitive(self.caps["boost"])
+        self.cool_button.set_sensitive(self.caps["fans"])
+        footer = add(self.root, box(False))
+        self.note = label(footer, "Connecting sensors…", "dim", True)
+        self.status = label(footer, "", "mini ice")
+        self.page(0)
+        self.root.connect("destroy", self.close)
+        self.animate_id = GLib.timeout_add(42, self.animate)
+        self.poll_id = GLib.timeout_add(2000, self.poll)
+        self.poll()
+
+    def page(self, i):
+        if i == 4 and self.studio is None:
+            from aero_mochi import Studio
+
+            self.studio = Studio(self.root.get_toplevel())
+            add(self.pages[4], self.studio, True)
+            self.studio.show()
+        if self.studio is not None:
+            self.studio.set_page_active(i == 4)
+        if (
+            self.tab == 3
+            and i != 3
+            and self.edit != self.curves["profiles"][self.current]
+        ):
+            self.message(
+                "Unsaved fan curve · Return to Profiles to apply or discard it."
+            )
+        self.tab = i
+        scroller = self.root.get_ancestor(Gtk.ScrolledWindow)
+        if scroller:
+            scroller.get_vadjustment().set_value(0)
+        for j, b in enumerate(self.nav):
+            selected(b, i == j, True)
+        self.stack.set_visible_child_name(str(i))
+        if i == 1:
+            self.table_update()
+
+    def dashboard(self):
+        page = self.pages[0]
+        self.hero = style(panel(page, gap=0), "hero")
+        self.fans = area(self.hero, 214, self.draw_fans)
+        row = add(page, box(False, 14, True), True)
+        side = panel(row, True, 10)
+        head = add(side, box())
+        label(head, "Custom profiles", "title", True)
+        self.active_settings = label(head, "", "dim")
+        buttons = add(side, box(False, 8, True), True)
+        self.profiles = {}
+        for name in curve.DEFAULTS:
+            b = style(Gtk.Button(), "tile")
+            inner = box(True, 3)
+            b.add(inner)
+            area(inner, 43, lambda w, c, k=name: art.icon(w, c, k))
+            label(inner, name, "", False, 0.5)
+            b.get_accessible().set_name(name + " custom profile")
+            b.connect("clicked", lambda _, k=name: self.choose_profile(k))
+            b.set_tooltip_text(
+                curve.DETAILS[name] + f" · CPU up to {curve.LIMITS[name]}%"
+            )
+            self.profiles[name] = add(buttons, b, True)
+        add(side, Gtk.Separator())
+        label(side, "Stock profiles", "title")
+        stock = add(side, box(False, 8, True))
+        self.stock = {}
+        for k in (1, 0, 2):
+            b = btn(stock, MODES[k], lambda k=k: self.stock_profile(k), grow=True)
+            b.set_tooltip_text(
+                "Use firmware and Ubuntu settings. Stops custom control."
+            )
+            b.get_accessible().set_name(MODES[k] + " stock profile")
+            self.stock[k] = b
+        self.mode_label = label(side, "", "dim")
+        chart = panel(row, True, 5)
+        header = add(chart, box(False, 4))
+        label(header, "History", "title", True)
+        self.tabs = [
+            btn(header, s, lambda i=i: self.choose(i))
+            for i, s in enumerate(("°C", "Watts", "Load"))
+        ]
+        self.legend = label(chart, "", "dim")
+        self.graph = area(chart, 102, self.draw_graph)
+        self.graph.set_has_tooltip(True)
+        self.graph.connect("query-tooltip", self.probe)
+        self.choose(0)
+        add(chart, Gtk.Separator())
+        strip = add(chart, box(False, 5, True))
+        self.metrics = []
+        for kind in ["ice", "fire"]:
+            col = add(strip, box(True, 2), True)
+            self.metrics.append(
+                (label(col, "–", "big " + kind), label(col, "–", "dim"))
+            )
+        bottom = add(page, box())
+        self.model = label(bottom, "", "fire", True)
+        self.light_stop = btn(bottom, "Lights active · Stop", self.stop_lights, "main")
+        self.light_stop.set_no_show_all(True)
+        self.motion = btn(bottom, "Pause motion", self.freeze, "flat")
+        self.motion.set_tooltip_text("Only pauses the dashboard artwork")
+        self.mini_shortcut = btn(bottom, "Mini monitor", self.toggle_mini)
+        for b in [*self.profiles.values(), *self.stock.values()]:
+            b.set_sensitive(self.caps["fans"])
+
+    def stop_lights(self):
+        if self.studio and self.studio.live:
+            self.studio.toggle_live()
+        self.light_stop.hide()
+
+    def device_page(self):
+        p = self.pages[5]
+        top = panel(p, True, 12)
+        label(top, "Device check", "big")
+        label(
+            top,
+            device.MODEL
+            + "    /    "
+            + ("Reference model" if device.KNOWN else "Read-only preview"),
+            "title blue",
+        )
+        self.checks = {}
+        for k, title, info in [
+            ("sensors", "Sensors", "Intel package temperature and NVIDIA telemetry"),
+            ("fans", "Fan profiles", "aorus_laptop driver and writable fan controls"),
+            ("cpu", "CPU limits", "Intel P-state and optional system helper"),
+            ("boost", "GPU Boost", "Model-specific firmware switch"),
+            ("battery", "Charging", "Charge limit and charge mode"),
+            ("rgb", "Mochi Lights", "Per-key lighting · USB 1044:7a3b"),
+            (
+                "game",
+                "Game reactions",
+                "Optional input helper · requires separate approval",
+            ),
+        ]:
+            row = add(top, box(False, 12))
+            label(row, title, "title", True)
+            label(row, info, "dim")
+            self.checks[k] = label(row, "Checking…", "blue", False, 1)
+            self.checks[k].set_size_request(155, -1)
+            add(top, Gtk.Separator())
+        label(
+            top,
+            "Unknown devices stay in preview mode. No data leaves this computer.",
+            "dim",
+        )
+        row = add(top, box())
+        label(
+            row,
+            "Aero Control   /   Mochi Atelier     ·     Community edition",
+            "dim",
+            True,
+        )
+        btn(row, "Check again", self.recheck)
+        btn(row, "View report", self.report, "main")
+
+    def recheck(self):
+        self.caps = device.capabilities()
+        for b in [
+            *self.profiles.values(),
+            *self.stock.values(),
+            self.cool_button,
+            self.fan_card,
+        ]:
+            b.set_sensitive(self.caps["fans"])
+        self.battery_card.set_sensitive(self.caps["battery"])
+        for b in self.boosts:
+            b.set_sensitive(self.caps["boost"])
+        self.curve_refresh()
+        self.poll()
+        self.message(
+            "Device check refreshed · Reopen the app after changing USB devices."
+        )
+
+    def report(self):
+        dialog = Gtk.Dialog(
+            title="Local compatibility report",
+            transient_for=self.root.get_toplevel(),
+            modal=True,
+        )
+        dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+        dialog.add_button("Copy report", Gtk.ResponseType.OK)
+        report = (
+            "Mochi Atelier · "
+            + device.MODEL
+            + "\n"
+            + "\n".join(k + " — " + v.get_text() for k, v in self.checks.items())
+        )
+        text = Gtk.Label(label=report, xalign=0, selectable=True)
+        text.set_margin_top(18)
+        text.set_margin_bottom(18)
+        text.set_margin_start(20)
+        text.set_margin_end(20)
+        dialog.get_content_area().add(text)
+        dialog.show_all()
+        if dialog.run() == Gtk.ResponseType.OK:
+            Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(report, -1)
+        dialog.destroy()
+
+    def probe(self, widget, x, y, keyboard, tip):
+        if not self.rows or keyboard:
+            return False
+        t = self.rows[-1]["time"] - 120 * (
+            1 - x / max(1, widget.get_allocated_width() - 40)
+        )
+        point = min(list(self.rows)[-65:], key=lambda r: abs(t - r["time"]))
+        if abs(point["time"] - t) > 3:
+            return False
+        cpu = number(point["cpu"])
+        tip.set_text(
+            time.strftime("%H:%M:%S", time.localtime(point["time"]))
+            + "   ·   Boost "
+            + str(point["boost"])
+            + "\nCPU "
+            + fmt(cpu / 1000 if cpu else None, " °C")
+            + "   ·   GPU "
+            + fmt(point["gpu"], " °C")
+            + "\n"
+            + fmt(point["watts"], " W", 1)
+            + "   /   "
+            + fmt(point["limit"], " W")
+            + "   ·   "
+            + fmt(point["load"], " %")
+        )
+        return True
+
+    def toggle_mini(self, *_):
+        if self.mini:
+            self.mini.destroy()
+            return
+        window = Gtk.Window(title="Aero Mini")
+        self.mini = window
+        window.set_keep_above(True)
+        window.set_resizable(False)
+        window.set_icon_name("mochi-atelier")
+        top = Gtk.HeaderBar(title="Aero Mini", show_close_button=True)
+        window.set_titlebar(top)
+        content = style(box(True, 7), "panel", "hero")
+        window.add(content)
+        self.mini_values = label(content, "", "title")
+        self.mini_detail = label(content, "", "dim")
+        self.mini_graph = area(content, 66, self.draw_graph)
+        self.mini_graph.set_size_request(320, 66)
+        window.connect("destroy", lambda *_: setattr(self, "mini", None))
+        self.update_mini()
+        window.show_all()
+
+    def update_mini(self):
+        if self.mini and self.data:
+            d = self.data
+            cpu = number(d["cpu"])
+            self.mini_values.set_markup(
+                '<span foreground="'
+                + ICE
+                + '">CPU '
+                + fmt(cpu / 1000 if cpu else None, " °C")
+                + '</span>    <span foreground="'
+                + FIRE
+                + '">GPU '
+                + fmt(d["gpu"], " °C")
+                + "</span>    "
+                + fmt(d["load"], " %")
+            )
+            self.mini_detail.set_text(
+                fmt(d["watts"], " W", 1)
+                + "   /   "
+                + fmt(d["limit"], " W")
+                + "     ·     "
+                + fmt(d["mhz"], " MHz")
+                + "     ·     Boost "
+                + d["boost"]
+            )
+            self.mini_graph.queue_draw()
+
+    def choose(self, i):
+        self.metric = i
+        for j, b in enumerate(self.tabs):
+            selected(b, i == j, True)
+        self.legend.set_markup(
+            (
+                '<span foreground="'
+                + ICE
+                + '">● CPU</span>     <span foreground="'
+                + FIRE
+                + '">● GPU</span>',
+                '<span foreground="'
+                + BLUE
+                + '">● Power draw</span>     <span foreground="'
+                + ICE
+                + '">● Enforced limit</span>',
+                '<span foreground="' + FIRE + '">● GPU load</span>',
+            )[i]
+            + "     ·     2 minutes"
+        )
+        self.graph.queue_draw()
+        if self.mini:
+            self.mini_graph.queue_draw()
+
+    def freeze(self):
+        self.paused = not self.paused
+        self.motion.set_label("Resume motion" if self.paused else "Pause motion")
+
+    def animate(self):
+        t = time.monotonic()
+        delta = min(0.12, t - self.last)
+        self.last = t
+        if self.tab == 0:
+            self.light_stop.set_visible(bool(self.studio and self.studio.live))
+        win = self.root.get_window()
+        if (
+            self.tab
+            or self.paused
+            or not self.root.get_mapped()
+            or (win and win.get_state() & Gdk.WindowState.ICONIFIED)
+        ):
+            return True
+        self.phase += delta
+        for i in range(2):
+            self.angle[i] = (
+                self.angle[i]
+                + delta
+                * min(3.2, (number(self.data.get("fan" + str(i + 1))) or 0) / 1900)
+            ) % math.tau
+        self.fans.queue_draw()
+        return True
+
+    def draw_fans(self, w, c):
+        art.hero(
+            c,
+            w.get_allocated_width(),
+            w.get_allocated_height(),
+            self.data,
+            self.angle,
+            self.phase,
+        )
+
+    def draw_graph(self, w, c):
+        width = w.get_allocated_width() - 40
+        height = w.get_allocated_height() - 16
+        top = [110, 120, 100][self.metric]
+        for i in range(3):
+            y = 8 + height * i / 2
+            ink(c, MUTED, 0.19)
+            c.set_line_width(1)
+            c.move_to(0, y)
+            c.line_to(width, y)
+            c.stroke()
+            text(c, width + 9, y + 4, str(top * (2 - i) // 2), 11, MUTED, 0)
+        if not self.rows:
+            return
+        end = self.rows[-1]["time"]
+        for key, col in (
+            (("cpu", ICE), ("gpu", FIRE)),
+            (("limit", ICE), ("watts", BLUE)),
+            (("load", FIRE),),
+        )[self.metric]:
+            prev = None
+            for r in list(self.rows)[-65:]:
+                val = number(r[key])
+                if val is None or end - r["time"] > 120:
+                    prev = None
+                    continue
+                if key == "cpu":
+                    val /= 1000
+                x = width * (1 - (end - r["time"]) / 120)
+                y = 8 + height * (1 - min(1, val / top))
+                if prev and r["time"] - prev[0] <= 5:
+                    c.move_to(prev[1], prev[2])
+                    c.line_to(x, y)
+                    ink(c, col)
+                    c.set_line_width(2)
+                    c.stroke()
+                prev = (r["time"], x, y)
+            if prev:
+                ink(c, col)
+                c.arc(prev[1], prev[2], 3, 0, math.tau)
+                c.fill()
+
+    def lab(self):
+        p = self.pages[1]
+        ctrl = panel(p)
+        row = add(ctrl, box())
+        label(row, "GPU Boost", "title", True)
+        self.boosts = [
+            btn(row, k, lambda i=i: self.change([("gpu_boost", i)]))
+            for i, k in enumerate(("Off", "Level 1", "Level 2", "Level 3"))
+        ]
+        self.boost_info = label(ctrl, "", "title blue")
+        self.cap = label(ctrl, "", "ice")
+        table = panel(p, True, 10)
+        row = add(table, box())
+        label(row, "Boost comparison", "title", True)
+        self.source = Gtk.ComboBoxText()
+        for s in ("Live session", "Skyrim test"):
+            self.source.append_text(s)
+        self.source.set_active(0)
+        add(row, self.source)
+        self.high = Gtk.CheckButton(label="GPU load ≥ 90%")
+        self.high.set_active(True)
+        add(row, self.high)
+        self.saved = []
+        self.history_size = 0
+        self.reload_history()
+        if not self.saved:
+            self.source.remove(1)
+        self.grid = []
+        for i, k in enumerate(("Boost", "Off", "Level 1", "Level 2", "Level 3")):
+            row = add(table, box(False, 4, True), True)
+            label(row, k, "mini" if not i else "ice", True)
+            self.grid.append(
+                [
+                    label(row, title if not i else "–", "dim" if not i else "", True, 1)
+                    for title in (
+                        "Samples",
+                        "Avg load",
+                        "Avg draw",
+                        "Max limit",
+                        "Avg clock",
+                        "Avg temp",
+                        "Thermal",
+                    )
+                ]
+            )
+        for line in self.grid:
+            line[-1].set_tooltip_text("Share of samples reporting thermal throttling")
+        self.track = area(table, 52, self.draw_track)
+        self.track.set_has_tooltip(True)
+        self.track.connect("query-tooltip", self.track_probe)
+        self.test_info = label(table, "", "blue")
+        self.source.connect("changed", lambda *_: self.table_update())
+        self.high.connect("toggled", lambda *_: self.table_update())
+        label(
+            table,
+            "Compare the same scene and cooling profile. This test does not measure FPS.",
+            "dim",
+        )
+        row = add(p, box())
+        self.counter = label(row, "", "dim", True)
+        self.reset_button = btn(row, "Reset live data", self.reset)
+        btn(row, "Export CSV", self.export, "main")
+
+    def reload_history(self):
+        try:
+            size = HISTORY.stat().st_size
+            if size == self.history_size:
+                return
+            with HISTORY.open() as f:
+                self.saved = [
+                    r
+                    for r in csv.DictReader(f)
+                    if r.get("game") == "1" and all(k in r for k in FIELDS)
+                ]
+            self.history_size = size
+        except (OSError, csv.Error, UnicodeError):
+            return
+
+    def track_probe(self, w, x, y, keyboard, tip):
+        data = self.dataset()
+        if not data or keyboard:
+            return False
+        r = data[
+            min(len(data) - 1, max(0, int(x * len(data) / w.get_allocated_width())))
+        ]
+        stamp = number(r["time"])
+        if stamp is None:
+            return False
+        tip.set_text(
+            time.strftime("%H:%M:%S", time.localtime(stamp))
+            + "    ·    Boost "
+            + r["boost"]
+            + "\nGPU "
+            + fmt(r["gpu"], " °C")
+            + "    ·    "
+            + fmt(r["load"], " %")
+            + "    ·    "
+            + fmt(r["watts"], " W", 1)
+            + "\n"
+            + fmt(r["mhz"], " MHz")
+            + "    ·    Limit "
+            + fmt(r["limit"], " W", 1)
+        )
+        return True
+
+    def draw_track(self, w, c):
+        rows = list(self.dataset())
+        width = w.get_allocated_width()
+        height = w.get_allocated_height()
+        if not rows:
+            return
+        # The strip shows the complete capture, independently of the table filter.
+        step = width / len(rows)
+        stride = max(1, math.ceil(1 / step))
+        for i in range(0, len(rows), stride):
+            batch = rows[i : i + stride]
+            load = max(number(r["load"]) or 0 for r in batch)
+            limited = any("Active" in (r["thermal"], r["swthermal"]) for r in batch)
+            bar = max(2, (height - 19) * load / 100)
+            ink(c, FIRE if limited else ICE, 0.92 if limited or load >= 90 else 0.42)
+            c.rectangle(i * step, height - bar - 17, max(1, stride * step - 0.7), bar)
+            c.fill()
+        text(c, 0, height - 2, "Full history   /   GPU load", 11, MUTED, 0)
+        text(c, width, height - 2, "Orange   /   thermal throttling", 11, FIRE, 1)
+
+    def dataset(self):
+        return self.saved if self.source.get_active() == 1 else self.rows
+
+    def table_update(self):
+        self.reset_button.set_sensitive(self.source.get_active() == 0)
+        self.reload_history()
+        self.track.queue_draw()
+        data = self.dataset()
+        for row, vals in zip(
+            self.grid[1:], summarize(data, 90 if self.high.get_active() else 0)
+        ):
+            for l, v in zip(row, vals):
+                l.set_text(v)
+        selected_rows = [
+            r
+            for r in data
+            if number(r.get("load")) is not None
+            and (not self.high.get_active() or number(r["load"]) >= 90)
+        ]
+        if selected_rows:
+            peak = max(
+                (
+                    number(r["watts"])
+                    for r in selected_rows
+                    if number(r["watts"]) is not None
+                ),
+                default=None,
+            )
+            self.test_info.set_text(
+                "Peak draw  "
+                + fmt(peak, " W", 1)
+                + "    ·    Thermal shows the share of throttled samples."
+            )
+        else:
+            self.test_info.set_text(
+                "No matching samples. Disable the 90% filter to include lower loads."
+            )
+        self.counter.set_text(f"{len(data)} samples  ·  every 2 s  ·  up to 2 hours")
+
+    def reset(self):
+        self.rows.clear()
+        self.highs.clear()
+        self.source.set_active(0)
+        self.table_update()
+        self.graph.queue_draw()
+
+    def export(self):
+        dest = Path.home() / time.strftime("Aero-%Y%m%d-%H%M%S.csv")
+        try:
+            with dest.open("x") as out:
+                writer = csv.DictWriter(out, fieldnames=FIELDS, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(self.dataset())
+            self.message("Saved in " + str(dest))
+        except OSError:
+            self.message("Could not save CSV.", True)
+
+    def curve_editor(self):
+        try:
+            self.curves = curve.load()
+        except (OSError, ValueError, TypeError, KeyError):
+            self.curves = {
+                "name": "Balanced",
+                "profiles": {k: v.copy() for k, v in curve.DEFAULTS.items()},
+            }
+        self.current = self.curves["name"]
+        self.edit = self.curves["profiles"][self.current].copy()
+        self.drag = None
+        p = self.pages[3]
+        top = panel(p)
+        row = add(top, box())
+        label(row, "CPU & fan curve", "title", True)
+        self.auth_button = btn(row, "Authorize CPU", self.authorize)
+        self.auth_button.set_sensitive(False)
+        self.curve_toggle = btn(row, "Start profile", self.cool)
+        self.curve_toggle.set_no_show_all(True)
+        self.choices = {}
+        row = add(top, box(False, 8, True))
+        for name in curve.DEFAULTS:
+            self.choices[name] = btn(
+                row,
+                f"{name}   ·   {curve.LIMITS[name]} %",
+                lambda name=name: self.select_curve(name),
+            )
+        self.intent = label(top, "", "ice")
+        self.curve_state = label(top, "", "dim")
+        mid = panel(p, True)
+        self.curve_caption = label(mid, "", "ice")
+        self.canvas = area(mid, 185, self.paint_curve)
+        self.canvas.set_can_focus(True)
+        self.canvas.get_accessible().set_name(
+            "Fan curve. Left and right select a point, up and down edit it."
+        )
+        self.canvas.connect("key-press-event", self.key_curve)
+        self.canvas.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.canvas.connect("button-press-event", self.press_curve)
+        self.canvas.connect("motion-notify-event", self.move_curve)
+        self.canvas.connect("button-release-event", self.end_curve)
+        self.canvas.set_tooltip_text(
+            "Drag points up or down. The final point stays at 100%."
+        )
+        self.live_curve = label(mid, "", "dim")
+        label(
+            mid,
+            "Control temperature is the higher of GPU and CPU minus 10 °C. Firmware takes over after cooling to 47 °C.",
+            "dim",
+        )
+        row = add(p, box())
+        btn(row, "Default curve", self.curve_default)
+        btn(row, "Discard", lambda: self.select_curve(self.curves["name"], True))
+        self.curve_note = label(row, "", "dim", True)
+        self.save_curve_button = btn(row, "Apply", self.commit_curve, "main")
+        self.select_curve(self.current, True)
+
+    def select_curve(self, name, force=False):
+        if not force and self.edit != self.curves["profiles"][self.current]:
+            self.message("Apply or discard your fan curve changes first.", True)
+            return
+        if not force and name == self.current:
+            return
+        self.current = name
+        self.edit = self.curves["profiles"][name].copy()
+        self.drag = None
+        for n, b in self.choices.items():
+            selected(b, n == name)
+        self.curve_refresh()
+
+    def curve_default(self):
+        self.edit = curve.DEFAULTS[self.current].copy()
+        self.curve_refresh()
+
+    def curve_refresh(self):
+        modified = self.edit != self.curves["profiles"][self.current]
+        dirty = modified or self.current != self.curves["name"]
+        self.curve_note.set_text("Unsaved changes" if dirty else "Saved")
+        self.save_curve_button.set_sensitive(self.caps["fans"])
+        self.save_curve_button.set_label("Apply" if dirty else "Activate")
+        energy = {
+            "balanced": "Balanced",
+            "power-saver": "Power saver",
+            "performance": "Performance",
+        }[curve.ENERGY[self.current]]
+        pct = curve.LIMITS[self.current]
+        self.intent.set_text(
+            f"{curve.DETAILS[self.current]}    /    CPU up to {pct} %    /    Ubuntu · {energy}"
+        )
+        self.curve_caption.set_text(
+            self.current + "    /    Drag or use arrow keys  ·  100% = level 229"
+        )
+        self.canvas.queue_draw()
+
+    def commit_curve(self):
+        profiles = dict(self.curves["profiles"])
+        profiles[self.current] = self.edit.copy()
+        saved = {"name": self.current, "profiles": profiles}
+        try:
+            curve.save(curve.CONFIG, curve.validate(saved))
+        except (OSError, ValueError):
+            self.message("Could not save curve.", True)
+            return
+        self.curves = saved
+        self.curve_refresh()
+        self.sync_curve(self.data)
+        self.start_profile()
+
+    def sync_curve(self, d):
+        running = d.get("skyrim_cooling")
+        actual = d.get("curve_name", "")
+        info = d.get("session", {})
+        managed = info.get("confirmed") is not None
+        self.curve_toggle.set_visible(bool(running and self.caps["fans"]))
+        self.curve_toggle.set_label("Stop profile" if running else "Start profile")
+        selected(self.curve_toggle, bool(running))
+        self.auth_button.set_label("CPU authorized" if managed else "Authorize CPU")
+        self.auth_button.set_sensitive(
+            bool(
+                self.caps["cpu"]
+                and running
+                and not managed
+                and not getattr(self, "authorizing", False)
+            )
+        )
+        state = (
+            ("Active · " + (actual or "Starting"))
+            if running
+            else "Off · Choose a profile to begin"
+        )
+        scope = (
+            "until Skyrim exits"
+            if info.get("game_bound")
+            else "until stopped or unplugged"
+        )
+        self.curve_state.set_text(
+            state
+            + "    /    Intel now "
+            + fmt(d.get("cpu_limit"), " %")
+            + "    /    "
+            + (scope if running else "Saved · " + self.curves["name"])
+            + "    /    CPU access up to 6 h"
+        )
+        cpu = number(d.get("cpu"))
+        gpu = number(d.get("gpu"))
+        self.temperature = (
+            max(gpu, cpu / 1000 - 10) if gpu is not None and cpu is not None else None
+        )
+        stage = (
+            "Firmware" if d.get("mode") != "5" else "Level " + str(d.get("speed", "–"))
+        )
+        self.live_curve.set_text(
+            "GPU  "
+            + fmt(gpu, " °C")
+            + "     /     CPU  "
+            + fmt(cpu / 1000 if cpu else None, " °C")
+            + "     /     Control  "
+            + fmt(self.temperature, " °C")
+            + "     /     "
+            + stage
+            + "     /     "
+            + fmt(d.get("fan1"))
+            + "  ·  "
+            + fmt(d.get("fan2"), " RPM")
+        )
+        self.canvas.queue_draw()
+
+    def point(self, w, i, pct):
+        return 54 + (w.get_allocated_width() - 92) * i / 6, 30 + (
+            w.get_allocated_height() - 65
+        ) * (100 - pct) / 70
+
+    def key_curve(self, w, e):
+        key = Gdk.keyval_name(e.keyval)
+        if key not in ("Left", "Right", "Up", "Down"):
+            return False
+        self.point_index = min(
+            5, max(0, self.point_index + int(key == "Right") - int(key == "Left"))
+        )
+        i = self.point_index
+        self.adjust(i, self.edit[i] + int(key == "Up") - int(key == "Down"))
+        return True
+
+    def press_curve(self, w, e):
+        if e.button != 1:
+            return False
+        for i, v in enumerate(self.edit[:-1]):
+            x, y = self.point(w, i, v)
+            if math.hypot(e.x - x, e.y - y) < 20:
+                self.point_index = i
+                w.grab_focus()
+                self.drag = i
+                w.grab_add()
+                return True
+        return False
+
+    def move_curve(self, w, e):
+        if self.drag is None:
+            return False
+        i = self.drag
+        val = round(100 - (e.y - 30) * 70 / (w.get_allocated_height() - 65))
+        return self.adjust(i, val)
+
+    def adjust(self, i, val):
+        lower = max(curve.FLOORS[i], self.edit[i - 1] if i else 0)
+        self.edit[i] = max(lower, min(val, self.edit[i + 1]))
+        self.curve_refresh()
+        self.curve_caption.set_text(
+            f"{self.current}    /    {curve.TEMPS[i]} °C    ·    {self.edit[i]} %    ·    Level {round(self.edit[i] * 2.29)}    /    Range {lower}–{self.edit[i + 1]} %"
+        )
+        return True
+
+    def end_curve(self, w, e):
+        if self.drag is not None:
+            self.move_curve(w, e)
+            self.drag = None
+            w.grab_remove()
+            self.curve_refresh()
+        return True
+
+    def paint_curve(self, w, c):
+        bottom = self.point(w, 0, 30)[1]
+        right = self.point(w, 6, 30)[0]
+        for pct in (40, 60, 80, 100):
+            x, y = self.point(w, 0, pct)
+            text(c, 39, y + 4, str(pct) + "%", 11, MUTED, 1)
+            ink(c, MUTED, 0.19)
+            c.move_to(x, y)
+            c.line_to(right, y)
+            c.set_line_width(1)
+            c.stroke()
+        for i, t in enumerate(curve.TEMPS):
+            x, y = self.point(w, i, 30)
+            text(c, x, y + 23, str(t) + " °C", 12, MUTED)
+        col = {"Silent": BLUE, "Balanced": ICE, "Gaming": "#ae511b", "Extreme": FIRE}[
+            self.current
+        ]
+        pts = [self.point(w, i, v) for i, v in enumerate(self.edit)]
+        c.move_to(*pts[0])
+        for xy in pts[1:]:
+            c.line_to(*xy)
+        c.line_to(right, bottom)
+        c.line_to(54, bottom)
+        c.close_path()
+        gradient = cairo.LinearGradient(0, 30, 0, bottom)
+        gradient.add_color_stop_rgba(0, *rgb(col), 0.32)
+        gradient.add_color_stop_rgba(1, *rgb(col), 0.02)
+        c.set_source(gradient)
+        c.fill()
+        c.move_to(*pts[0])
+        for xy in pts[1:]:
+            c.line_to(*xy)
+        ink(c, col)
+        c.set_line_width(3)
+        c.stroke()
+        if getattr(self, "temperature", None) is not None and self.temperature >= 50:
+            i = min(6, (self.temperature - 50) / 5)
+            x, y = self.point(w, i, curve.level(self.edit, self.temperature))
+            c.save()
+            ink(c, WHITE, 0.6)
+            c.set_line_width(1.5)
+            c.set_dash([4, 4])
+            c.move_to(x, bottom)
+            c.line_to(x, y)
+            c.stroke()
+            c.restore()
+            c.save()
+            c.translate(x, y)
+            disc(c, 14, WHITE, 0.17)
+            disc(c, 4, WHITE)
+            c.restore()
+        for i, (x, y) in enumerate(pts):
+            c.save()
+            c.translate(x, y)
+            if w.has_focus() and i == self.point_index:
+                disc(c, 16, BLUE, 1, 2)
+            disc(c, 13, col, 0.18)
+            disc(c, 8, col)
+            disc(c, 4, "#101928" if i < 6 else WHITE)
+            text(c, 0, -15, str(self.edit[i]) + " %", 13, WHITE if i < 6 else FIRE)
+            c.restore()
+
+    def controls(self):
+        p = self.pages[2]
+        top = add(p, box(False, 12, True), True)
+        fans = self.fan_card = panel(top, True, 12)
+        fans.set_sensitive(self.caps["fans"])
+        label(fans, "01    /    COOLING", "mini ice")
+        label(fans, "Fan control", "big")
+        self.fan_info = label(fans, "", "dim")
+        label(fans, "Manual level  ·  0 to 229", "")
+        speed = number(read(B / "fan_custom_speed"))
+        self.speed = scale(fans, 0, 229, 1, speed if speed is not None else 150)
+        btn(fans, "Auto with speed cap", lambda: self.custom(4))
+        btn(fans, "Set fixed speed…", lambda: self.custom(5))
+        btn(
+            fans,
+            "Restore normal mode",
+            lambda: self.change([("fan_mode", 0)], "balanced"),
+            "flat",
+        )
+        battery = self.battery_card = panel(top, True, 12)
+        battery.set_sensitive(self.caps["battery"])
+        label(battery, "02    /    POWER", "mini fire")
+        self.battery = label(battery, "Battery", "big")
+        self.batinfo = label(battery, "", "dim")
+        label(battery, "Charge limit in percent", "")
+        self.limit = scale(battery, 60, 100, 1, number(read(B / "charge_limit")) or 80)
+        btn(
+            battery,
+            "Apply charge limit",
+            lambda: self.change(
+                [("charge_mode", 1), ("charge_limit", round(self.limit.get_value()))]
+            ),
+        )
+        btn(battery, "Disable charge limit", lambda: self.change([("charge_mode", 0)]))
+        self.limit_info = label(battery, "", "ice")
+        bottom = panel(p, True)
+        row = add(bottom, box())
+        label(row, "Shortcuts", "title", True)
+        btn(row, "✿   Mochi Lights", lambda: self.page(4))
+        self.cool_button = btn(row, "Start profile", self.cool)
+        self.limit_game = btn(row, "Authorize CPU", self.authorize)
+        self.limit_game.set_sensitive(False)
+        self.sensors = label(bottom, "", "dim")
+        self.peaks = label(bottom, "", "ice")
+        self.highs = {}
+        label(
+            bottom,
+            "Manual fan control ends the current custom profile.",
+            "dim",
+        )
+
+    def choose_profile(self, name):
+        if self.edit != self.curves["profiles"][self.current]:
+            self.page(3)
+            self.message("Apply or discard your fan curve changes first.", True)
+            return
+        self.select_curve(name, True)
+        self.commit_curve()
+
+    def authorize(self):
+        if not device.helper("cpu-limit"):
+            self.message("CPU helper unavailable · See Device Check", True)
+            return
+        if getattr(self, "authorizing", False):
+            return
+        info = curve.runtime()
+        if info.get("confirmed") is not None:
+            self.message("CPU access granted.")
+            return
+        if not info.get("pid"):
+            self.message("Start a profile first.", True)
+            return
+        self.authorizing = True
+        self.message("Approve CPU control for up to six hours in Ubuntu.")
+        try:
+            proc = subprocess.Popen(
+                [
+                    "/usr/bin/pkexec",
+                    str(device.HELPERS / "cpu-limit"),
+                    str(info["pid"]),
+                ]
+            )
+        except OSError:
+            self.authorizing = False
+            self.message("Ubuntu authorization unavailable.", True)
+            return
+
+        def check_auth():
+            if self.dead:
+                return False
+            if proc.poll() is not None:
+                self.authorizing = False
+                self.message(
+                    "CPU authorization ended."
+                    if proc.returncode == 0
+                    else "CPU access declined. Check fans and power separately.",
+                    proc.returncode != 0,
+                )
+                self.poll()
+                return False
+            if curve.runtime().get("confirmed") is not None:
+                self.authorizing = False
+                self.message(
+                    "CPU access granted. Stop the profile to restore settings."
+                )
+                threading.Thread(target=proc.wait, daemon=True).start()
+                self.poll()
+                return False
+            return True
+
+        GLib.timeout_add(500, check_auth)
+
+    def start_profile(self):
+        if not self.caps["fans"]:
+            return
+        if self.data.get("ac") != "1":
+            self.message("Profile saved. Connect AC power to activate.", True)
+            return
+        if not self.data.get("skyrim_cooling") and self.data.get("mode") not in (
+            "0",
+            "1",
+            "2",
+        ):
+            self.message("Restore normal mode in Controls, then start a profile.", True)
+            return
+        try:
+            run("systemctl", "--user", "start", "aero-skyrim-cooling.service")
+        except (OSError, subprocess.SubprocessError):
+            self.message("Profile could not start.", True)
+            return
+        self.message("Activating profile…")
+        self.request_id = getattr(self, "request_id", 0) + 1
+        rid = self.request_id
+        until = time.monotonic() + 10
+
+        def confirm():
+            if self.dead or rid != self.request_id:
+                return False
+            info = curve.runtime()
+            if info.get("name") == self.curves["name"]:
+                self.poll()
+                if info.get("confirmed") is None and info["name"] != "Extreme":
+                    self.authorize()
+                else:
+                    self.message(
+                        info["name"] + " loaded. Check CPU settings in Profiles."
+                    )
+                return False
+            if time.monotonic() > until:
+                self.message(
+                    "Profile not confirmed. Check sensors and AC power.",
+                    True,
+                )
+                return False
+            return True
+
+        GLib.timeout_add(400, confirm)
+
+    def cool(self):
+        if not self.data.get("skyrim_cooling"):
+            self.commit_curve()
+            return
+        self.request_id = getattr(self, "request_id", 0) + 1
+        try:
+            run("systemctl", "--user", "stop", "aero-skyrim-cooling.service")
+            self.message("Profile stopped. Refreshing system values.")
+        except (OSError, subprocess.SubprocessError):
+            self.message("Could not confirm profile stop.", True)
+        self.poll()
+
+    def stock_profile(self, k):
+        self.request_id = getattr(self, "request_id", 0) + 1
+        self.change([("fan_mode", k)], PROFILES[k])
+
+    def custom(self, mode):
+        value = round(self.speed.get_value())
+        if mode == 5 or value < 100:
+            dialog = Gtk.MessageDialog(
+                transient_for=self.root.get_toplevel(),
+                modal=True,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.OK_CANCEL,
+                text=f"{MODES[mode]} at level {value} apply?",
+            )
+            dialog.format_secondary_text(
+                "Cooling may be insufficient under load. Use Gaming for games."
+            )
+            dialog.set_default_response(Gtk.ResponseType.CANCEL)
+            accept = dialog.run() == Gtk.ResponseType.OK
+            dialog.destroy()
+            if not accept:
+                return
+        self.change([("fan_custom_speed", value), ("fan_mode", mode)])
+
+    def message(self, s, error=False):
+        self.note.set_text(s)
+        ctx = self.note.get_style_context()
+        (ctx.add_class if error else ctx.remove_class)("fire")
+
+    def change(self, changes, profile=None):
+        if not device.KNOWN:
+            return
+        if getattr(self, "writing", False):
+            return
+        self.writing = True
+        self.stack.set_sensitive(False)
+        self.message("Checking setting…")
+
+        def task():
+            try:
+                if any(node.startswith("fan_") for node, _ in changes):
+                    run("systemctl", "--user", "stop", "aero-skyrim-cooling.service")
+                apply(changes, profile)
+                ok = True
+            except (ValueError, OSError, subprocess.SubprocessError):
+                ok = False
+            GLib.idle_add(self.changed, ok)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def changed(self, ok):
+        if self.dead:
+            return
+        self.writing = False
+        self.stack.set_sensitive(True)
+        self.message(
+            "Setting confirmed by the system."
+            if ok
+            else "Not fully applied. Check permissions and current values.",
+            not ok,
+        )
+        self.poll()
+
+    def poll(self):
+        if self.busy:
+            return True
+        self.busy = True
+
+        def task():
+            try:
+                d = sample()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                d = None
+            GLib.idle_add(self.update, d)
+
+        threading.Thread(target=task, daemon=True).start()
+        return True
+
+    def update(self, d):
+        self.busy = False
+        if self.dead:
+            return
+        if not d:
+            self.message("Could not read sensors.", True)
+            return
+        self.data = d
+        self.update_mini()
+        if not self.rows or d["time"] - self.rows[-1]["time"] >= 2:
+            self.rows.append(d)
+        if len(self.rows) == 1 and self.note.get_text().startswith("Connecting"):
+            self.message(
+                "Sensors connected" if d["gpu"] else "GPU unavailable", not d["gpu"]
+            )
+        cpu = number(d["cpu"])
+        cpu = cpu / 1000 if cpu is not None else None
+        load = fmt(d["load"], " %")
+        limit = fmt(d["limit"], " W")
+        watts = fmt(d["watts"], " W", 1)
+        profile = {
+            "performance": "Performance",
+            "power-saver": "Power saver",
+            "balanced": "Balanced",
+        }.get(d["profile"], d["profile"])
+        self.metrics[0][0].set_text(watts)
+        self.metrics[0][1].set_text("GPU · Limit " + limit)
+        self.metrics[1][0].set_text(fmt(d["mhz"], " MHz"))
+        self.metrics[1][1].set_text(fmt(d["vram"], " MiB VRAM"))
+        for k, v in self.checks.items():
+            if k == "sensors":
+                v.set_text(
+                    "Available"
+                    if cpu is not None and d["gpu"]
+                    else "Partial"
+                    if cpu is not None or d["gpu"]
+                    else "Unavailable"
+                )
+            else:
+                v.set_text(
+                    ("Detected" if k == "rgb" else "Available")
+                    if self.caps[k]
+                    else "Unavailable"
+                )
+        mode = d.get("curve_name") or dict(enumerate(MODES)).get(number(d["mode"]), "–")
+        self.mode_label.set_text(
+            ("Custom" if d.get("curve_name") else "Firmware")
+            + " · "
+            + mode
+            + "     /     GPU Boost "
+            + (d["boost"] or "–")
+            + "     /     Load "
+            + load
+        )
+        self.active_settings.set_text(
+            "CPU limit  " + fmt(d.get("cpu_limit"), " %") + "   ·   " + profile
+        )
+        for i, b in self.profiles.items():
+            selected(b, d.get("curve_name") == i)
+        for i, b in self.stock.items():
+            selected(
+                b,
+                not d.get("skyrim_cooling")
+                and d["mode"] == str(i)
+                and d["profile"] == PROFILES[i],
+            )
+        for i, b in enumerate(self.boosts):
+            selected(b, d["boost"] == str(i))
+        self.boost_info.set_text(
+            f"{watts} draw    /    {limit} limit    ·    GPU {load}    ·    "
+            + fmt(d["mhz"], " MHz")
+        )
+        flags = []
+        if "Active" in (d["thermal"], d["swthermal"]):
+            flags.append("Thermal limit active")
+        if d["cap"] == "Active":
+            flags.append("Power limit active")
+        self.cap.set_text(
+            "   ·   ".join(flags)
+            or (
+                "No power or thermal limits reported"
+                if all(d[k] == "Not Active" for k in ("cap", "thermal", "swthermal"))
+                else "Limit status unavailable"
+            )
+        )
+        self.fan_info.set_text(
+            "Current level  "
+            + (d["speed"] or "–")
+            + "    ·    "
+            + fmt(d["fan1"])
+            + " / "
+            + fmt(d["fan2"], " RPM")
+        )
+        warn = "Active" in (d["thermal"], d["swthermal"])
+        self.model.set_text(
+            "THERMAL LIMIT ACTIVE"
+            if warn
+            else device.MODEL
+            if device.KNOWN
+            else "Preview · See Device Check"
+        )
+        ctx = self.model.get_style_context()
+        (ctx.add_class if warn else ctx.remove_class)("fire")
+        self.battery.set_text("Battery  " + fmt(d["battery"], " %"))
+        supply = {"1": "AC power", "0": "On battery"}.get(d["ac"], "–")
+        self.batinfo.set_text(supply + "    ·    " + fmt(d["cycles"], " cycles"))
+        self.limit_info.set_text(
+            "Charge limit  "
+            + {"0": "off", "1": fmt(d["target"], " %")}.get(d["charge"], "–")
+        )
+        self.sync_curve(d)
+        active = d.get("skyrim_cooling", False)
+        selected(self.cool_button, active)
+        managed = d.get("session", {}).get("confirmed") is not None
+        self.limit_game.set_label("CPU authorized" if managed else "Authorize CPU")
+        self.limit_game.set_sensitive(
+            bool(
+                self.caps["cpu"]
+                and active
+                and not managed
+                and not getattr(self, "authorizing", False)
+            )
+        )
+        self.cool_button.set_label("Stop profile" if active else "Start profile")
+        self.sensors.set_text(
+            "CPU  "
+            + fmt(cpu, " °C")
+            + "     /     GPU  "
+            + fmt(d["gpu"], " °C")
+            + "     /     Power profile  "
+            + profile
+            + "    /    Intel limit  "
+            + fmt(d.get("cpu_limit"), " %")
+        )
+        for key, value in [
+            ("CPU", cpu),
+            ("GPU", number(d["gpu"])),
+            ("Power", number(d["watts"])),
+        ]:
+            if value is not None:
+                self.highs[key] = max(self.highs.get(key, 0), value)
+        self.peaks.set_text(
+            "Session peaks     "
+            + "     /     ".join(
+                k + "  " + fmt(v, " W" if k == "Power" else " °C")
+                for k, v in self.highs.items()
+            )
+        )
+        self.status.set_text(
+            supply.upper()
+            + "    /    "
+            + fmt(d["battery"], " %")
+            + "    •    "
+            + time.strftime("%H:%M:%S")
+        )
+        if self.tab == 1:
+            self.table_update()
+        self.graph.queue_draw()
+        self.fans.queue_draw()
+
+    def close(self, *_):
+        if self.dead:
+            return
+        self.dead = True
+        if self.studio is not None:
+            self.studio.close_studio()
+        if self.mini:
+            self.mini.destroy()
+        GLib.source_remove(self.animate_id)
+        GLib.source_remove(self.poll_id)
+
+
+def theme():
+    css = Gtk.CssProvider()
+    css.load_from_data(CSS.encode())
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, 800)
+
+
+def header():
+    bar = Gtk.HeaderBar(show_close_button=True)
+    brand = box(False, 10)
+    cat = area(brand, 42, lambda w, c: art.icon(w, c, "cat"))
+    cat.set_size_request(65, 42)
+    label(brand, "Aero Control", "big")
+    label(brand, " / ", "dim")
+    label(brand, "Mochi Atelier", "title blue")
+    bar.pack_start(brand)
+    return bar
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.codingsupply.MochiAtelier")
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        shortcut = Gio.SimpleAction.new("mochi", None)
+        shortcut.connect("activate", self.open_mochi)
+        self.add_action(shortcut)
+
+    def open_mochi(self, *args):
+        self.do_activate()
+        self.ui.page(4)
+
+    def do_activate(self):
+        if self.get_active_window():
+            self.get_active_window().present()
+            return
+        theme()
+        w = Gtk.ApplicationWindow(
+            application=self, title="Aero Control · Mochi Atelier"
+        )
+        w.set_icon_name("mochi-atelier")
+        w.set_default_size(1100, 800)
+        bar = header()
+        w.set_titlebar(bar)
+        ui = self.ui = Control()
+        w.connect("delete-event", ui.close)
+        mini = Gtk.Button(label="◱   Mini")
+        mini.set_tooltip_text("Toggle the floating monitor")
+        mini.connect("clicked", ui.toggle_mini)
+        bar.pack_end(mini)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_propagate_natural_height(True)
+        scroll.set_propagate_natural_width(True)
+        scroll.add(ui.root)
+        w.add(scroll)
+        w.show_all()
+        ui.page(0 if device.KNOWN else 5)
+
+
+if __name__ == "__main__":
+    app = App()
+    if "--mochi" in sys.argv:
+        app.register(None)
+        if app.get_is_remote():
+            app.activate_action("mochi", None)
+            Gio.DBusConnection.flush_sync(app.get_dbus_connection(), None)
+            sys.exit(0)
+        GLib.idle_add(app.open_mochi)
+    sys.exit(app.run([sys.argv[0]]))

@@ -1,0 +1,8 @@
+[Unit]
+Description=Aero Control · Mochi Atelier - CPU and fan profiles
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/mochi-atelier/lib/aero-skyrim-cooling
+ExecStopPost=%h/.local/share/mochi-atelier/lib/aero-skyrim-cooling --restore
+TimeoutStopSec=10

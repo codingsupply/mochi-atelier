@@ -1,0 +1,45 @@
+window,.root,headerbar,dialog,.background,viewport {background:#fff8f2;color:#45233d;}
+headerbar {border:0;border-bottom:1px solid #e8d4e0;box-shadow:none;padding:3px 12px;}
+label,entry,scale value,headerbar button {color:#45233d;font-family:"Ubuntu","Adwaita Sans",sans-serif;font-size:15px;}
+.dim {color:#72596f;font-size:13px;}
+.mini {font-weight:700;font-size:12px;letter-spacing:1px;color:#745b73;}
+.big {font-size:23px;font-weight:800;}
+.title {font-size:19px;font-weight:800;}
+.ice {color:#12684f;}
+.fire {color:#aa3e2e;}
+.blue {color:#7441ab;}
+.panel {background:#fffcf8;border:1px solid #dfc5d6;border-radius:22px;padding:15px;}
+.hero {background-image:linear-gradient(112deg,#e7dcff,#ddcbff 43%,#ede0ff);border-color:#d6bff1;border-radius:30px;padding:7px 12px;}
+button,entry,combobox button {background-image:none;background-color:#fffaf6;border:1px solid #e1ccdb;box-shadow:none;text-shadow:none;border-radius:13px;min-height:25px;padding:6px 12px;color:#46233e;}
+entry {background:white;}
+button label {font-size:14px;font-weight:700;}
+button:hover {background:#f5eafa;border-color:#bf97ce;}
+button:focus {border-color:#905ec7;}
+button.on,button.main {background:linear-gradient(#e7d4ff,#d6b9ff);border-color:#b997e2;}
+button.on label,button.main label {color:#3a1548;}
+button.flat {background:transparent;border-color:transparent;}
+button.flat label {color:#563850;}
+button.flat:hover {background:#f6e8fa;}
+button:disabled label {color:#a397a2;}
+button.nav {border-radius:24px;padding:6px 9px;}
+button.nav label {font-size:15px;}
+button.tile {padding:8px 4px;border-radius:18px;}
+button.tile.on {background:linear-gradient(#9866d5,#753fbe);border-color:#7744b5;}
+button.tile.on label {color:white;}
+scale trough {background:#e8dff1;min-height:7px;border:0;}
+scale highlight {background:linear-gradient(90deg,#96e3c2,#57caa6);}
+scale slider {background:#fff;border:2px solid #72c59f;min-height:16px;min-width:16px;}
+scale value {color:#196e51;}
+separator {background:#e4d3dd;}
+menu,menuitem,popover,combobox window,combobox list,combobox row {background:#fff9f3;color:#45233d;}
+menuitem:hover,combobox row:selected {background:#eadbff;}
+tooltip,tooltip label {background:#40233b;color:#fff8fa;}
+.mochi .brand {font-size:23px;font-weight:900;}
+.mochi {background:#f1e7ff;padding:14px;border-radius:22px;}
+.mochi .muted {color:#684b66;font-size:13px;}
+.mochi .tag {background:#dcf6e9;border-radius:12px;padding:5px 12px;color:#196e51;font-weight:700;}
+.mochi .board {background:linear-gradient(165deg,#4c3a69,#33224b);border-radius:17px;padding:12px;border:2px solid #d3aef1;}
+.mochi .board label {color:#ffefff;}
+.mochi button:checked,.mochi .primary {background:linear-gradient(#9465cf,#7442b1);border-color:#7940bc;}
+.mochi .primary label,.mochi button:checked label {color:white;}
+.mochi scale {padding:7px;}

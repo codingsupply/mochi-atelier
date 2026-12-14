@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.ruff_cache/
+*.csv
+dist/
+*.deb
+*.log

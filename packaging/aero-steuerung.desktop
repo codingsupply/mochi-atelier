@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Mochi Atelier · Aero Control
+GenericName=Laptop Control Center
+Comment=Monitor fans, adjust power profiles and design keyboard lighting
+Exec=mochi-atelier
+Icon=mochi-atelier
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=Mochi Lights;Keyboard;RGB;Aero Control Center;Skyrim;Temperature;Fan;GPU;Boost;Cooling;Gigabyte;Tastatur;Lüfter;Steuerung;
+StartupWMClass=io.github.codingsupply.MochiAtelier
+Actions=Mochi;
+
+[Desktop Action Mochi]
+Name=Mochi Lights
+Icon=mochi-atelier
+Exec=mochi-atelier --mochi
