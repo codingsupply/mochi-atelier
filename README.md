@@ -2,7 +2,7 @@
 
 A community-built Linux control center for the **Gigabyte AERO 15 XD**. Watch both fans spin with live RPM, tune a cooling curve, compare NVIDIA power limits and paint a per-key lighting scene in one GTK window.
 
-[Download the Ubuntu alpha](https://github.com/codingsupply/mochi-atelier/releases/tag/v0.1.0-alpha.1) · [Hardware checklist](#hardware-checklist) · [Report a laptop model](https://github.com/codingsupply/mochi-atelier/issues/new?template=model.md)
+[Download the Ubuntu alpha](https://github.com/codingsupply/mochi-atelier/releases/tag/v0.2.0-alpha.1) · [Hardware checklist](#hardware-checklist) · [Report a laptop model](https://github.com/codingsupply/mochi-atelier/issues/new?template=model.md)
 
 ![Cockpit with two animated fans, temperatures, custom and stock profiles, and a two-minute graph](docs/cockpit.png)
 
@@ -10,16 +10,16 @@ A community-built Linux control center for the **Gigabyte AERO 15 XD**. Watch bo
 
 ## Try it on Ubuntu
 
-Download the `.deb` and `SHA256SUMS` from the [same release](https://github.com/codingsupply/mochi-atelier/releases/tag/v0.1.0-alpha.1). In the download directory, run
+Download the `.deb` and `SHA256SUMS` from the [same release](https://github.com/codingsupply/mochi-atelier/releases/tag/v0.2.0-alpha.1). In the download directory, run
 
 ```sh
 sha256sum -c SHA256SUMS
-sudo apt install ./mochi-atelier_0.1.0-alpha1_all.deb
+sudo apt install ./mochi-atelier_0.2.0-alpha1_all.deb
 systemctl --user daemon-reload
 mochi-atelier
 ```
 
-Search Ubuntu Applications for **Mochi Atelier**, **Aero Control** or **RGB**. Right-click the launcher for **Mochi Lights** or run `mochi-atelier --mochi`. Open **Device Check** before applying any setting. The package installs the app and a user service. It does not install a kernel driver, change device permissions, enable a service at boot or install privileged helpers.
+Search Ubuntu Applications for **Mochi Atelier**, **Aero Control** or **RGB**. Right-click the launcher for **Mochi Lights** or run `mochi-atelier --mochi`. Open **Device Check** before applying any setting. The package installs the app and two user services. It does not install a kernel driver, change device permissions, enable a service at boot or install privileged helpers.
 
 ### Run from source
 
@@ -67,6 +67,19 @@ The controller samples every two seconds and uses the higher of GPU temperature 
 
 ![Mochi Lights showing the full QWERTZ keyboard and number pad in Raindrops](docs/lights.png)
 
+### Keep your lighting after closing the app
+
+Pick a preset, animation or painted layout and click **Set as default** at the top. Mochi applies it immediately and remembers the colors, brightness and speed for future desktop logins. The green badge shows your saved default. **＋ Save** still creates a named preset in your library without changing the login default.
+
+- **Start live** temporarily takes over the keyboard. **Stop live** or closing the window restores your default. Experimenting in preview leaves the keyboard alone.
+- **Lights off** keeps the saved default for your next login. **Remove default** disables login restoration and returns to your last firmware preset.
+- Animated defaults run in a small user service while the desktop session is active. Firmware presets, painted layouts and the white Skyrim base are applied once. Skyrim reactions always require a separate **Enable in game** approval.
+- Restoration starts at graphical login on Ubuntu with systemd. It does not write a permanent firmware profile or run on the boot screen. Disable any other RGB login scripts to avoid conflicts.
+
+The snapshot is stored in `~/.config/gigabyte-rgb/default.json`. To troubleshoot, run `systemctl --user status mochi-lights.service`. After upgrading, close any old app window and run `systemctl --user daemon-reload` before reopening Mochi.
+
+### Live effects
+
 Try **Raindrops**, **Runner**, **Aquarium**, **Typing Fire**, **Genesis** or **Skyrim**. The preview uses the reference laptop’s German QWERTZ layout, including the number pad. Static color previews approximate firmware programs. The Skyrim white point compensates for the LEDs on the reference unit.
 
 1. Choose an animation and adjust brightness and speed. Preview works without USB access.
@@ -101,10 +114,11 @@ Reopen the app. Installation puts two root-owned executables in `/usr/local/libe
 
 ## Remove
 
-Stop the custom profile and close the app first. For the Debian package use `sudo apt remove mochi-atelier`. For the source install only, remove its per-user files with
+Choose **Remove default** if enabled, stop the custom profile and close the app first. If you already closed the window, you can disable login lighting with `systemctl --user disable --now mochi-lights.service`. For the Debian package use `sudo apt remove mochi-atelier`. For the source install only, remove its per-user files with
 
 ```sh
 rm -f ~/.local/bin/mochi-atelier ~/.local/bin/aero-steuerung
+rm -f ~/.config/systemd/user/mochi-lights.service
 rm -f ~/.local/share/applications/aero-steuerung.desktop ~/.config/systemd/user/aero-skyrim-cooling.service
 rm -f ~/.local/share/icons/hicolor/256x256/apps/mochi-atelier.png
 rm -r ~/.local/share/mochi-atelier
@@ -115,7 +129,7 @@ To remove the optional helpers separately, use `sudo rm -f /usr/local/libexec/mo
 
 ## Development
 
-Run `python3 tests/core.py` for the controller, storage, RGB packet and helper simulations. In a GTK session, run `python3 tests/ui.py` to exercise all pages with synthetic data. Add `--screenshots` to regenerate the gallery. Build the package and checksum with `./packaging/build-deb.sh`. Hardware reports are welcome through the compatibility issue template. Please omit serial numbers and personal paths.
+Run `python3 tests/core.py` for the controller, storage, RGB packet and helper simulations. Use `python3 tests/test_lighting.py` to check the login player and saved scenes with a simulated keyboard. In a GTK session, run `python3 tests/ui.py` to exercise all pages with synthetic data. Add `--screenshots` to regenerate the gallery. Build the package and checksum with `./packaging/build-deb.sh`. Hardware reports are welcome through the compatibility issue template. Please omit serial numbers and personal paths.
 
 ## Credits and license
 

@@ -35,7 +35,9 @@ def shot(name):
     pump()
     img = w.get_pixbuf()
     print(name, img.get_width(), img.get_height(), flush=True)
-    if "--screenshots" in sys.argv:
+    if "--screenshots" in sys.argv or (
+        "--lights-shot" in sys.argv and name == "lights"
+    ):
         img.savev(str(root / "docs" / f"{name}.png"), "png", [], [])
 
 
@@ -106,8 +108,29 @@ for idx, name in enumerate(
             assert s.effect == key and s.preview
         s.effects["tropfen"].clicked()
         pump(1.2)
+        import lighting
+
+        with (
+            patch.object(m["device"], "keyboard", return_value=True),
+            patch.object(lighting, "service") as ctl,
+        ):
+            s.set_default(True)
+            s.pending.result(timeout=3)
+            pump(0.08)
+            assert lighting.saved()["effect"] == "tropfen"
+            ctl.assert_called_with("restart")
     shot(name)
     if idx == 4:
+        with (
+            patch.object(m["device"], "keyboard", return_value=True),
+            patch.object(lighting, "service") as ctl,
+            patch.object(s, "output"),
+        ):
+            s.set_default(False)
+            s.pending.result(timeout=3)
+            pump(0.08)
+            ctl.assert_called_with("disable", "--now")
+            assert lighting.saved() is None
         for i, b in enumerate(s.tabs):
             b.clicked()
             pump(0.1)

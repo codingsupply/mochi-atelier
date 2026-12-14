@@ -1,0 +1,15 @@
+[Unit]
+Description=Mochi Atelier keyboard lighting
+PartOf=graphical-session.target
+ConditionPathExists=%h/.config/gigabyte-rgb/default.json
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 %h/.local/share/mochi-atelier/lib/lighting.py
+TimeoutStartSec=6
+TimeoutStopSec=4
+RemainAfterExit=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

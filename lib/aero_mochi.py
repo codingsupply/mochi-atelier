@@ -17,7 +17,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
-import device, art
+import device, art, lighting
 
 BIN = Path(__file__).resolve().parent
 CONFIG = Path.home() / ".config/gigabyte-rgb"
@@ -55,14 +55,7 @@ KEYS = effects["KEYS"]
 GRID = effects["GRID"]
 Tastatur = effects["Tastatur"]
 MODES = ["Presets", "Animations", "Paint keys"]
-ANIMATIONS = {
-    "gaming": "Skyrim",
-    "tropfen": "Raindrops",
-    "laeufer": "Runner",
-    "aquarium": "Aquarium",
-    "tippfeuer": "Typing Fire",
-    "genesis": "Genesis",
-}
+ANIMATIONS = lighting.NAMES
 COLORS = {
     "rot": "ff455f",
     "orange": "ff873e",
@@ -407,6 +400,7 @@ class Studio(Gtk.Box):
         self.painting = {}
         self.history = []
         self.live = False
+        self.background_paused = False
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.pending = None
         self.last = None
@@ -441,7 +435,8 @@ class Studio(Gtk.Box):
         label(brand, "Mochi Lights", "brand")
         self.pack_start(brand, False, False, 0)
         label(brand, "", expand=True)
-        label(brand, "AERO 15 XD" if device.keyboard() else "Preview · QWERTZ", "tag")
+        if not device.keyboard():
+            label(brand, "Preview · QWERTZ", "tag")
         root = self
         top = box(root)
         self.tabs = []
@@ -530,6 +525,22 @@ class Studio(Gtk.Box):
             controls, "Brightness", 0, 100, self.state["helligkeit"]
         )
         self.speed = self.slider(controls, "Speed", 1, 10, 11 - self.state["tempo"])
+        defaults = box(brand)
+        defaults.set_valign(Gtk.Align.CENTER)
+        self.default_label = label(defaults, "", "tag")
+        self.clear_default = button(
+            defaults, "Remove default", lambda: self.set_default(False)
+        )
+        self.save_default = button(
+            defaults, "Set as default", lambda: self.set_default(True)
+        )
+        self.save_default.set_sensitive(device.keyboard())
+        self.save_default.set_tooltip_text(
+            "Apply now and restore at desktop login. Game input always requires approval."
+        )
+        self.clear_default.set_tooltip_text(
+            "Disable login lighting and return to your last firmware preset."
+        )
         footer = box(root)
         self.status = label(footer, "Preview", "muted", True)
         self.status.set_ellipsize(3)
@@ -556,8 +567,81 @@ class Studio(Gtk.Box):
             )
         self.loading = False
         self.show_all()
-        self.set_mode(1)
+        scene = self.show_default()
+        if scene:
+            self.apply_scene(scene)
+        else:
+            self.set_mode(1)
         self.timer = GLib.timeout_add(40, self.tick)
+
+    def snapshot(self):
+        return dict(
+            state=self.state.copy(),
+            mode=self.mode,
+            effect=self.effect,
+            paint=self.painting.copy(),
+        )
+
+    def show_default(self):
+        scene = lighting.saved()
+        self.clear_default.set_sensitive(
+            device.keyboard() and lighting.DEFAULT_FILE.exists()
+        )
+        title = "Login default · Off"
+        if scene:
+            state = scene["state"]
+            name = [
+                program_names[state["programm"]] + " · " + color_names[state["farbe"]],
+                ANIMATIONS[scene["effect"]],
+                "Painted keys",
+            ][scene["mode"]]
+            title = f"Login default · {name} · {state['helligkeit']}%"
+        self.default_label.set_text(title)
+        return scene
+
+    def set_default(self, enable):
+        if not device.keyboard():
+            return
+        scene = lighting.validate(self.snapshot()) if enable else None
+        self.stop_game()
+        self.live = False
+        self.action.set_label("Start live")
+        self.set_sensitive(False)
+        self.status.set_text("Updating login lighting…")
+        self.pending = self.pool.submit(self.configure, scene)
+        self.pending.add_done_callback(
+            lambda future: GLib.idle_add(self.configured, future)
+        )
+
+    def configured(self, future):
+        if self.timer:
+            self.set_sensitive(True)
+            if not future.exception():
+                self.status.set_text("Login lighting updated")
+            self.show_default()
+        return False
+
+    def configure(self, scene):
+        self.release()
+        old = lighting.saved()
+        if scene:
+            store(lighting.DEFAULT_FILE, scene)
+            try:
+                lighting.service("enable")
+                lighting.service("restart")
+            except (RuntimeError, OSError):
+                if old:
+                    store(lighting.DEFAULT_FILE, old)
+                    lighting.service("restart")
+                else:
+                    lighting.DEFAULT_FILE.unlink(missing_ok=True)
+                    lighting.service("disable", "--now")
+                raise
+        else:
+            lighting.service("disable", "--now")
+            lighting.DEFAULT_FILE.unlink(missing_ok=True)
+            self.restore()
+        self.background_paused = False
 
     def slider(self, parent, title, low, high, value):
         row = box(parent, expand=True)
@@ -805,7 +889,9 @@ class Studio(Gtk.Box):
             try:
                 self.pending.result()
             except Exception as error:  # noqa: BLE001 - handle worker and USB backend failures
-                self.pool.submit(self.release)
+                self.pool.submit(
+                    self.restore if self.live and lighting.saved() else self.release
+                )
                 self.stop_game()
                 self.live = False
                 self.action.set_label("Start live")
@@ -830,6 +916,9 @@ class Studio(Gtk.Box):
 
     def output(self, mode, state, frame):
         # All USB operations run on the same worker, including shutdown.
+        if not self.background_paused and lighting.DEFAULT_FILE.exists():
+            lighting.service("stop")
+            self.background_paused = True
         if self.device is None and not device.keyboard():
             raise PermissionError("Unsupported keyboard")
         if self.device is None:
@@ -863,6 +952,11 @@ class Studio(Gtk.Box):
             self.pending = self.pool.submit(self.restore)
 
     def restore(self):
+        self.release()
+        if lighting.saved():
+            lighting.service("restart")
+            self.background_paused = False
+            return
         self.output(0, DEFAULT | read_json(STATE, {}), {})
 
     def off(self):
@@ -884,7 +978,7 @@ class Studio(Gtk.Box):
         self.timer = None
         if self.preview:
             self.preview.stop.set()
-        if self.live and self.mode != 0:
+        if self.live and (self.mode != 0 or lighting.saved()):
             self.pool.submit(self.restore)
         self.pool.submit(self.release)
         self.pool.shutdown(wait=True)
@@ -914,12 +1008,7 @@ class Studio(Gtk.Box):
         if response == Gtk.ResponseType.OK and name:
             if name in self.profiles and not self.confirm(f"Overwrite “{name}”?"):
                 return
-            data = {
-                "state": self.state.copy(),
-                "mode": self.mode,
-                "effect": self.effect,
-                "paint": self.painting.copy(),
-            }
+            data = self.snapshot()
             self.update_profiles(self.profiles | {name: data}, name)
 
     def confirm(self, title):
@@ -956,6 +1045,14 @@ class Studio(Gtk.Box):
         if not name:
             return
         profile = self.profiles[name]
+        try:
+            self.apply_scene(lighting.validate(profile))
+        except (ValueError, TypeError, KeyError):
+            self.status.set_text(
+                "This preset is invalid or from an unsupported version."
+            )
+
+    def apply_scene(self, profile):
         self.loading = True
         self.state = profile["state"].copy()
         self.remember()
